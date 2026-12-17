@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import logging
-from enum import Enum
-from typing import Optional
+from enum import StrEnum
 
 logger = logging.getLogger(__name__)
 
 
-class CacheKeyNamespace(str, Enum):
+class CacheKeyNamespace(StrEnum):
     WALLET = "wallet"
     RATE_LIMIT = "rate-limit"
     SESSION = "session"
@@ -23,6 +22,11 @@ _NAMESPACE_TTL_LIMITS: dict[CacheKeyNamespace, int] = {
     CacheKeyNamespace.METRICS: 30,
 }
 
+# Fail at import time if any namespace is missing an explicit TTL ceiling.
+_missing_namespaces = set(CacheKeyNamespace) - set(_NAMESPACE_TTL_LIMITS)
+if _missing_namespaces:
+    raise RuntimeError(f"Missing TTL limits for namespaces: {sorted(_missing_namespaces)}")
+
 
 class CacheGovernance:
     """Validates cache keys against namespace rules and enforces TTL limits."""
@@ -30,7 +34,7 @@ class CacheGovernance:
     @staticmethod
     def validate_namespace(namespace: CacheKeyNamespace) -> None:
         if not isinstance(namespace, CacheKeyNamespace):
-            raise ValueError(f"Unknown cache namespace: {namespace}")
+            raise ValueError(f"Unknown cache namespace: {namespace!r}")
 
     @staticmethod
     def max_ttl(namespace: CacheKeyNamespace) -> int:
@@ -39,8 +43,13 @@ class CacheGovernance:
 
     @staticmethod
     def enforce_ttl(namespace: CacheKeyNamespace, requested_ttl: int) -> int:
-        """Return the effective TTL, clamped to the policy maximum."""
+        """Return a valid, non-negative TTL clamped to the namespace maximum."""
         CacheGovernance.validate_namespace(namespace)
+        if isinstance(requested_ttl, bool) or not isinstance(requested_ttl, int):
+            raise TypeError(f"TTL must be an int, got {type(requested_ttl).__name__}")
+        if requested_ttl < 0:
+            raise ValueError(f"TTL must be non-negative, got {requested_ttl}")
+
         max_ttl = _NAMESPACE_TTL_LIMITS[namespace]
         if requested_ttl > max_ttl:
             logger.warning(
@@ -58,19 +67,38 @@ class CacheGovernance:
 
 
 class CacheKeyBuilder:
-    """Utility that constructs properly namespaced cache keys."""
+    """Constructs and parses colon-delimited namespaced cache keys."""
 
     @staticmethod
     def build(namespace: CacheKeyNamespace, *parts: str) -> str:
         CacheGovernance.validate_namespace(namespace)
-        joined = ":".join(parts)
-        return f"{namespace.value}:{joined}" if joined else namespace.value
+        clean_parts: list[str] = []
+        for part in parts:
+            if not isinstance(part, str):
+                raise TypeError(f"Cache key segment must be str, got {type(part).__name__}")
+            stripped = part.strip()
+            if not stripped:
+                raise ValueError("Cache key segment must not be empty or whitespace")
+            if ":" in stripped:
+                raise ValueError(f"Cache key segment must not contain ':': {stripped!r}")
+            clean_parts.append(stripped)
+
+        if not clean_parts:
+            return namespace.value
+        return f"{namespace.value}:{':'.join(clean_parts)}"
 
     @staticmethod
-    def parse(key: str) -> tuple[Optional[CacheKeyNamespace], str]:
-        """Return (namespace, rest) or (None, key) if prefix is unknown."""
-        for ns in CacheKeyNamespace:
-            prefix = ns.value + ":"
-            if key.startswith(prefix):
-                return ns, key[len(prefix):]
-        return None, key
+    def parse(key: str) -> tuple[CacheKeyNamespace | None, str]:
+        """Return (namespace, remainder) or (None, key) if no namespace matches."""
+        if not isinstance(key, str) or not key:
+            return None, key
+
+        namespace_str, sep, rest = key.partition(":")
+        try:
+            namespace = CacheKeyNamespace(namespace_str)
+        except ValueError:
+            return None, key
+
+        if not sep:
+            return namespace, ""
+        return namespace, rest
